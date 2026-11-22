@@ -2376,6 +2376,7 @@
         <input type="number" class="form-input" id="customScoreInput" placeholder="Свой счёт" min="0">
         <button class="btn btn-secondary" onclick="selectCustomScore()">OK</button>
       </div>
+      <button id="scorePickerConfirmBtn" class="btn btn-primary" style="width:100%; margin-top: 12px; display:none;" onclick="confirmAmerScore()">Сохранить</button>
       <button class="btn btn-secondary" style="width:100%; margin-top: 12px;" onclick="clearScore()">Сбросить</button>
     </div>
   </div>
@@ -4655,6 +4656,10 @@ function openTournament(id) {
   document.querySelector('#tournamentModal .modal').style.maxWidth = '700px';
   const modal = document.getElementById('tournamentModal');
   const content = document.getElementById('modalContent');
+  // Скролл не сбрасывается при перерисовке того же турнира (раньше: прыжок наверх после каждого счёта)
+  const modalBox = modal.querySelector('.modal');
+  const keepScroll = modal.classList.contains('open') && content.dataset.tid === id;
+  const prevScrollTop = keepScroll ? modalBox.scrollTop : 0;
 
   const userEmail = (currentUser?.email || '').toLowerCase();
   const isOrganizerOrAdmin = isAdmin || (isCreatorEmail(t.createdBy));
@@ -5043,6 +5048,8 @@ function openTournament(id) {
   }
 
   content.innerHTML = html;
+  content.dataset.tid = id;
+  modalBox.scrollTop = prevScrollTop; // для нового турнира prevScrollTop = 0
   modal.classList.add('open');
 }
 
@@ -6347,42 +6354,97 @@ function pairKey(a, b) {
 let scorePickerState = { tournamentId: null, roundIdx: null, matchIdx: null, points: 24 };
 
 function openScorePicker(tournamentId, roundIdx, matchIdx, points) {
-  scorePickerState = { tournamentId, roundIdx, matchIdx, points };
+  scorePickerState = { tournamentId, roundIdx, matchIdx, points, pendingValue: null, matchSig: null };
   const modal = document.getElementById('scorePickerModal');
   const grid = document.getElementById('scoreGrid');
   const title = document.getElementById('scorePickerTitle');
 
   const t = tournaments.find(x => x.id === tournamentId);
+  const match = t?.schedule?.[roundIdx]?.[matchIdx];
+  // Подпись ячейки на момент открытия — защита от записи после изменения расписания
+  scorePickerState.matchSig = JSON.stringify(match || null);
   const key1 = `${roundIdx}_${matchIdx}_0`;
   const currentScore = t?.scores?.[key1];
 
-  title.textContent = `Счёт для раунда ${roundIdx + 1}, матч ${matchIdx + 1}`;
+  // Имена пар: судья должен ВИДЕТЬ, для кого вводит счёт (защита от чужой ячейки)
+  let team1Name = '?', team2Name = '?';
+  if (t && match) {
+    if (t.type === 'roundrobin' && t.pairs) {
+      const pair1 = t.pairs.find(pp => pp.id === match.pair1Id);
+      const pair2 = t.pairs.find(pp => pp.id === match.pair2Id);
+      team1Name = pair1 ? pair1.playerIds.map(pid => getPlayerNameById(pid)).join(' & ') : '?';
+      team2Name = pair2 ? pair2.playerIds.map(pid => getPlayerNameById(pid)).join(' & ') : '?';
+    } else if (match.team1 && Array.isArray(match.team1)) {
+      team1Name = match.team1.map(i => getPlayerNameById(t.playerIds[i])).join(' & ');
+      team2Name = match.team2.map(i => getPlayerNameById(t.playerIds[i])).join(' & ');
+    } else {
+      team1Name = match.pair1Players ? match.pair1Players.map(pid => getPlayerNameById(pid)).join(' & ') : '?';
+      team2Name = match.pair2Players ? match.pair2Players.map(pid => getPlayerNameById(pid)).join(' & ') : '?';
+    }
+  }
 
-  // Hide tennis-specific labels
-  document.getElementById('scorePickerTeam1Label').style.display = 'none';
+  title.textContent = `${team1Name} — ${team2Name}`;
+  const subLabel = document.getElementById('scorePickerTeam1Label');
+  subLabel.textContent = `Раунд ${roundIdx + 1}, матч ${matchIdx + 1} · до ${points} очков`;
+  subLabel.style.display = 'block';
   document.getElementById('scorePickerTeam2Section').style.display = 'none';
 
   let html = '';
   for (let i = 0; i <= points; i++) {
     const selected = currentScore === i ? 'selected' : '';
-    html += `<button class="score-grid-btn ${selected}" onclick="selectScore(${i})">${String(i).padStart(2, '0')}</button>`;
+    html += `<button class="score-grid-btn ${selected}" onclick="pickAmerScore(${i})">${String(i).padStart(2, '0')}</button>`;
   }
   grid.innerHTML = html;
 
+  // Подтверждение: тап выбирает значение, сохранение — только по кнопке
+  const confirmBtn = document.getElementById('scorePickerConfirmBtn');
+  scorePickerState.pendingValue = (typeof currentScore === 'number') ? currentScore : null;
+  if (scorePickerState.pendingValue !== null) {
+    confirmBtn.textContent = `Сохранить: ${scorePickerState.pendingValue} : ${points - scorePickerState.pendingValue}`;
+    confirmBtn.style.display = 'block';
+  } else {
+    confirmBtn.style.display = 'none';
+  }
+
   document.getElementById('customScoreInput').value = '';
   modal.classList.add('show');
+}
+
+// Выбор значения без немедленного сохранения — защита от промаха и двойного тапа
+function pickAmerScore(value) {
+  if (!scorePickerState || scorePickerState.roundIdx === null || scorePickerState.roundIdx === undefined) return;
+  scorePickerState.pendingValue = value;
+  const buttons = document.getElementById('scoreGrid').querySelectorAll('.score-grid-btn');
+  buttons.forEach((b, idx) => b.classList.toggle('selected', idx === value));
+  const pts = scorePickerState.points || 24;
+  const btn = document.getElementById('scorePickerConfirmBtn');
+  btn.textContent = `Сохранить: ${value} : ${pts - value}`;
+  btn.style.display = 'block';
+}
+
+async function confirmAmerScore() {
+  const { tournamentId, roundIdx, matchIdx, pendingValue } = scorePickerState;
+  if (pendingValue === null || pendingValue === undefined) {
+    showToast("Сначала выберите значение", "error");
+    return;
+  }
+  closeScorePicker();
+  await updateScoreAuto(tournamentId, roundIdx, matchIdx, pendingValue);
 }
 
 function closeScorePicker() {
   const modal = document.getElementById('scorePickerModal');
   modal.classList.remove('show');
   modal.style.zIndex = '';
+  const cb = document.getElementById('scorePickerConfirmBtn');
+  if (cb) cb.style.display = 'none';
   document.getElementById('scorePickerTeam1Label').style.display = 'none';
   document.getElementById('scorePickerTeam2Section').style.display = 'none';
 }
 
 function openTennisScorePicker(tournamentId, roundIdx, matchIdx, pair1Id, pair2Id) {
-  scorePickerState = { tournamentId, roundIdx, matchIdx, isTennis: true };
+  const tSig = tournaments.find(x => x.id === tournamentId);
+  scorePickerState = { tournamentId, roundIdx, matchIdx, isTennis: true, matchSig: JSON.stringify(tSig?.schedule?.[roundIdx]?.[matchIdx] || null) };
   const modal = document.getElementById('scorePickerModal');
   const grid = document.getElementById('scoreGrid');
   const grid2 = document.getElementById('scoreGrid2');
@@ -6462,6 +6524,11 @@ async function selectTennisScore(team, value) {
       return;
     }
 
+    const curMatch = (t.schedule && t.schedule[roundIdx]) ? t.schedule[roundIdx][matchIdx] : null;
+    if (scorePickerState.matchSig && JSON.stringify(curMatch || null) !== scorePickerState.matchSig) {
+      showToast("Расписание изменилось — откройте счёт этой ячейки заново", "error");
+      return;
+    }
     closeScorePicker();
     try {
       await db.collection("padel_tournaments").doc(tournamentId).update({
@@ -6476,10 +6543,8 @@ async function selectTennisScore(team, value) {
   }
 }
 
-async function selectScore(value) {
-  const { tournamentId, roundIdx, matchIdx } = scorePickerState;
-  closeScorePicker();
-  await updateScoreAuto(tournamentId, roundIdx, matchIdx, value);
+function selectScore(value) {
+  pickAmerScore(value);
 }
 
 async function selectCustomScore() {
@@ -6489,11 +6554,19 @@ async function selectCustomScore() {
     showToast("Введите корректное число", "error");
     return;
   }
-  await selectScore(value);
+  pickAmerScore(value);
+  input.value = '';
 }
 
 async function clearScore() {
   const { tournamentId, roundIdx, matchIdx } = scorePickerState;
+  const t0 = tournaments.find(x => x.id === tournamentId);
+  const curM0 = (t0 && t0.schedule && t0.schedule[roundIdx]) ? t0.schedule[roundIdx][matchIdx] : null;
+  if (scorePickerState.matchSig && JSON.stringify(curM0 || null) !== scorePickerState.matchSig) {
+    closeScorePicker();
+    showToast("Расписание изменилось — откройте счёт этой ячейки заново", "error");
+    return;
+  }
   closeScorePicker();
   const key1 = `${roundIdx}_${matchIdx}_0`;
   const key2 = `${roundIdx}_${matchIdx}_1`;
@@ -6526,7 +6599,7 @@ function openScoreEditModal(tournamentId) {
   const t = tournaments.find(x => x.id === tournamentId);
   if (!t || !t.schedule) return;
 
-  scoreEditState = { tournamentId };
+  scoreEditState = { tournamentId, sig: JSON.stringify({ s: t.schedule || null, r: t.scheduleRests || null, p: t.pairs || null }) };
   const modal = document.getElementById('scoreEditModal');
   const content = document.getElementById('scoreEditContent');
 
@@ -6593,6 +6666,11 @@ async function saveScoreEditModal() {
   const { tournamentId } = scoreEditState;
   const t = tournaments.find(x => x.id === tournamentId);
   if (!t || !t.schedule) return;
+  const curSig = JSON.stringify({ s: t.schedule || null, r: t.scheduleRests || null, p: t.pairs || null });
+  if (scoreEditState.sig && curSig !== scoreEditState.sig) {
+    showToast("Расписание изменилось с момента открытия редактора — перепроверьте счёт и сохраните снова", "error");
+    return;
+  }
 
   const updates = {};
   const newScores = { ...(t.scores || {}) };
@@ -6692,6 +6770,11 @@ async function updateScoreAuto(tournamentId, roundIdx, matchIdx, value) {
   const s1 = parseInt(value) || 0;
   const t = tournaments.find(x => x.id === tournamentId);
   if (!t) return;
+  const curMatch = (t.schedule && t.schedule[roundIdx]) ? t.schedule[roundIdx][matchIdx] : null;
+  if (scorePickerState && scorePickerState.matchSig && JSON.stringify(curMatch || null) !== scorePickerState.matchSig) {
+    showToast("Расписание изменилось — откройте счёт этой ячейки заново", "error");
+    return;
+  }
 
   const points = t.pointsPerMatch || 24;
   const s2 = points - s1;
