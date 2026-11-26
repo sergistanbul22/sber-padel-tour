@@ -1161,6 +1161,8 @@
     align-items: center;
     justify-content: center;
     padding: 20px;
+    /* iOS: модалка не лезет под градиент системного статус-бара (viewport-fit=cover) */
+    padding-top: max(20px, calc(env(safe-area-inset-top, 0px) + 20px));
   }
 
   .modal-overlay.open,
@@ -1178,6 +1180,7 @@
     width: 100%;
     max-width: 500px;
     max-height: 90vh;
+    max-height: min(90vh, calc(100vh - env(safe-area-inset-top, 0px) - 64px));
     overflow-y: auto;
     padding: 28px;
   }
