@@ -853,6 +853,12 @@
   .match-avatars .player-avatar-mini + .player-avatar-mini { margin-left: -9px; }
   .match-avatars .player-avatar-mini { box-shadow: 0 0 0 2px var(--bg-card); }
 
+  /* LIVE-бейдж живой турнирной таблицы (во время турнира) */
+  .live-badge { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 700; color: #fff; background: var(--danger); border-radius: 10px; padding: 2px 8px; vertical-align: middle; margin-left: 8px; letter-spacing: .4px; }
+  .live-badge .live-dot { width: 7px; height: 7px; border-radius: 50%; background: #fff; animation: livePulse 1.2s ease-in-out infinite; }
+  @keyframes livePulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
+  @media (prefers-reduced-motion: reduce) { .live-badge .live-dot { animation: none; } }
+
   /* Карточки игр (профиль + раздел «Игры»): пара одной строкой, счёт под парами */
   .game-pair-names { flex: 1; min-width: 0; font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .game-card-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--border); }
@@ -2860,6 +2866,13 @@ function applyTournamentsRows(rows) {
   updateStats();
   recalcTournamentCounts();
   if (currentUser && document.getElementById('section-home')?.classList.contains('active')) renderHomeStats();
+  // Живое обновление открытой карточки турнира: счёт и таблица обновляются у всех зрителей
+  // (без разрушения действий организатора: открытый пикер счёта / режимы редактирования блокируют авто-перерисовку)
+  const openTid = document.getElementById('modalContent')?.dataset?.tid;
+  if (openTid && document.getElementById('tournamentModal')?.classList.contains('open')
+      && !(scorePickerState && scorePickerState.tournamentId) && !editingSchedule && !editingPairs) {
+    openTournament(openTid);
+  }
 }
 function applyTrainingsRows(rows) {
   perfMark('snap:trainings (' + rows.length + ' docs)');
@@ -4848,6 +4861,12 @@ function openTournament(id) {
     }
   }
 
+  // Живая турнирная таблица во время идущего турнира (обновляется у всех зрителей через live-подписку)
+  if (t.status === 'active') {
+    const live = computeLiveStandings(t);
+    if (live) html += renderLiveStandingsHtml(live);
+  }
+
   // Schedule
   if (t.schedule && t.schedule.length > 0 && (t.status === 'active' || t.status === 'finished')) {
     html += '<h3 style="font-size: 18px; margin-bottom: 16px;"><svg class="li"><use href="#i-clipboard"/></svg> Расписание</h3>';
@@ -5240,8 +5259,7 @@ function americanoPlayerStory(t, pid) {
 }
 
 // Позиции участников после раунда roundIdx (0-based)
-function americanoPositions(t, roundIdx) {
-  const pids = t.playerIds || [];
+function americanoPositions(t, roundIdx) {  const pids = t.playerIds || [];
   const before = t.ratingsBefore || {};
   const ratingOf = pid => {
     if (before[pid] && typeof before[pid].rating === 'number') return before[pid].rating;
@@ -5258,6 +5276,96 @@ function americanoPositions(t, roundIdx) {
   const pos = {};
   totals.forEach((x, i) => { pos[x.pid] = i + 1; });
   return pos;
+}
+
+// ---- Живая турнирная таблица (во время идущего турнира) ----
+// Считается на клиенте из t.schedule + t.scores — данных достаточно,
+// обновление зрителям обеспечивает живая подписка на padel_tournaments.
+function computeLiveStandings(t) {
+  const schedule = t.schedule || [];
+  const scores = t.scores || {};
+  if (!schedule.length) return null;
+  const played = (r, m) => typeof scores[`${r}_${m}_0`] === 'number' && typeof scores[`${r}_${m}_1`] === 'number';
+
+  // Последний раунд с хотя бы одним сыгранным матчем (для подписи «после раунда N»)
+  let lastPlayedRound = 0;
+  schedule.forEach((matches, r) => {
+    (matches || []).forEach((mt, m) => { if (played(r, m)) lastPlayedRound = r + 1; });
+  });
+  if (!lastPlayedRound) return null; // счёта ещё нет — таблицу не показываем
+
+  if (t.type === 'roundrobin' && t.pairs) {
+    const stats = {};
+    t.pairs.forEach(p => { stats[p.id] = { pair: p, played: 0, wins: 0, losses: 0, gf: 0, ga: 0 }; });
+    schedule.forEach((matches, r) => {
+      (matches || []).forEach((mt, m) => {
+        if (!played(r, m)) return;
+        const a = stats[mt.pair1Id], b = stats[mt.pair2Id];
+        if (!a || !b) return;
+        const s1 = scores[`${r}_${m}_0`], s2 = scores[`${r}_${m}_1`];
+        a.played++; b.played++;
+        a.gf += s1; a.ga += s2; b.gf += s2; b.ga += s1;
+        if (s1 > s2) { a.wins++; b.losses++; } else { b.wins++; a.losses++; }
+      });
+    });
+    const rows = Object.values(stats).map(s => ({ ...s, diff: s.gf - s.ga }));
+    rows.sort((x, y) => (y.wins - x.wins) || (y.diff - x.diff) || (y.gf - x.gf));
+    return { kind: 'pairs', rows, lastPlayedRound, totalRounds: schedule.length };
+  }
+
+  // Американо / Americano Flex: сумма очков по игрокам, ничья — по рейтингу (как americanoPositions)
+  const pids = t.playerIds || [];
+  const totals = pids.map(pid => ({ pid, pts: 0, played: 0 }));
+  schedule.forEach((matches, r) => {
+    (matches || []).forEach((mt, m) => {
+      if (!played(r, m)) return;
+      const s1 = scores[`${r}_${m}_0`], s2 = scores[`${r}_${m}_1`];
+      let teams = null;
+      if (Array.isArray(mt.team1) && Array.isArray(mt.team2)) teams = [mt.team1, mt.team2];
+      else if (Array.isArray(mt.pair1Players) && Array.isArray(mt.pair2Players))
+        teams = [mt.pair1Players.map(id => pids.indexOf(id)), mt.pair2Players.map(id => pids.indexOf(id))];
+      if (!teams) return;
+      teams.forEach((team, ti) => {
+        (team || []).forEach(pi => {
+          const pid = pids[pi];
+          if (!pid) return;
+          const rec = totals.find(x => x.pid === pid);
+          if (rec) { rec.pts += (ti === 0 ? s1 : s2); rec.played++; }
+        });
+      });
+    });
+  });
+  const ratingOf = pid => {
+    const rb = (t.ratingsBefore || {})[pid];
+    if (rb && typeof rb.rating === 'number') return rb.rating;
+    const p = players.find(x => x.id === pid);
+    return p && typeof p.rating === 'number' ? p.rating : 0;
+  };
+  totals.sort((a, b) => (b.pts - a.pts) || (ratingOf(b.pid) - ratingOf(a.pid)));
+  return { kind: 'players', rows: totals, lastPlayedRound, totalRounds: schedule.length };
+}
+
+function renderLiveStandingsHtml(live) {
+  let rowsHtml;
+  if (live.kind === 'pairs') {
+    rowsHtml = live.rows.map((s, i) => {
+      const names = (s.pair.playerIds || []).map(pid => getPlayerNameById(pid)).join(' & ');
+      const diffStr = s.diff > 0 ? '+' + s.diff : ('' + s.diff);
+      return `<div class="leaderboard-row">
+        <span class="leaderboard-rank">${i + 1}</span>
+        <span class="leaderboard-player">${escapeHtml(names)}<br><small style="color:var(--text-muted);font-size:12px">Игры ${s.wins}-${s.losses} | Очки ${s.gf}-${s.ga}</small></span>
+        <span class="leaderboard-score">${diffStr}</span>
+      </div>`;
+    }).join('');
+  } else {
+    rowsHtml = live.rows.map((s, i) => `<div class="leaderboard-row">
+        <span class="leaderboard-rank">${i + 1}</span>
+        <span class="leaderboard-player">${escapeHtml(getPlayerNameById(s.pid))}<br><small style="color:var(--text-muted);font-size:12px">Сыграно матчей: ${s.played}</small></span>
+        <span class="leaderboard-score">${s.pts}</span>
+      </div>`).join('');
+  }
+  return `<h3 style="font-size: 18px; margin: 24px 0 16px;"><svg class="li"><use href="#i-trophy"/></svg> Турнирная таблица<span class="live-badge"><span class="live-dot"></span>LIVE</span><br><small style="font-size:12px;color:var(--text-muted);font-weight:400;">после раунда ${live.lastPlayedRound} из ${live.totalRounds}</small></h3>
+    <div class="card" style="padding: 0; overflow: hidden;">${rowsHtml}</div>`;
 }
 
 function toggleTournamentDetail(tid) {
